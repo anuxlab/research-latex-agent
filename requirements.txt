@@ -1,0 +1,6 @@
+langgraph>=1.0.0
+langchain-core>=0.3.0
+langchain-ollama>=0.3.0
+langchain-openai>=0.3.0
+requests>=2.32.0
+pybtex>=0.24.0

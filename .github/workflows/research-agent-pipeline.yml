@@ -1,0 +1,285 @@
+name: Research LaTeX Agent Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      paper_dir:
+        description: 'Paper directory path'
+        type: string
+        required: true
+        default: 'papers/sample-paper'
+      root_file:
+        description: 'Root LaTeX file inside paper_dir'
+        type: string
+        required: true
+        default: 'main.tex'
+      bib_file:
+        description: 'BibTeX file inside paper_dir'
+        type: string
+        required: false
+        default: 'references.bib'
+      latex_engine:
+        description: 'LaTeX compiler engine'
+        type: choice
+        default: 'pdflatex'
+        options:
+          - pdflatex
+          - xelatex
+          - lualatex
+      texlive_version:
+        description: 'TeX Live container version'
+        type: choice
+        default: 'latest'
+        options:
+          - latest
+          - '2026'
+          - '2025'
+          - '2024'
+      agent_mode:
+        description: 'Automation mode'
+        type: choice
+        default: 'full_pipeline'
+        options:
+          - full_pipeline
+          - fix_latex_only
+          - format_convert
+          - literature_review
+          - validate_citations
+          - compile_only
+      target_format:
+        description: 'Target journal/conference format (for format_convert or full_pipeline)'
+        type: choice
+        default: 'none'
+        options:
+          - none
+          - IEEEtran
+          - acmart
+          - springer_lncs
+          - arxiv_preprint
+      literature_query:
+        description: 'Search query for literature review or claim validation'
+        type: string
+        required: false
+        default: ''
+      custom_instructions:
+        description: 'Extra instructions passed directly to the LangGraph agent'
+        type: string
+        required: false
+        default: ''
+      enable_searxng:
+        description: 'Start ephemeral SearXNG Docker container for web search'
+        type: boolean
+        default: true
+      llm_provider:
+        description: 'LLM backend (local Ollama on runner or OpenAI-compatible API)'
+        type: choice
+        default: 'ollama_local'
+        options:
+          - ollama_local
+          - openai_compatible_api
+      model_name:
+        description: 'Model name (e.g., qwen2.5-coder:3b, qwen3:4b, or API model ID)'
+        type: string
+        required: true
+        default: 'qwen2.5-coder:3b'
+      max_agent_steps:
+        description: 'Max LangGraph tool-calling iterations (bounds CPU time)'
+        type: string
+        required: true
+        default: '8'
+      auto_create_pr:
+        description: 'Create a Pull Request with agent modifications'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  # ------------------------------------------------------------------
+  # JOB 1: Initial LaTeX Compilation (isolated disk for TeX Live)
+  # ------------------------------------------------------------------
+  initial-compile:
+    runs-on: ubuntu-latest
+    outputs:
+      compile_outcome: ${{ steps.tex.outcome }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Compile initial LaTeX document
+        id: tex
+        continue-on-error: true
+        uses: xu-cheng/latex-action@v4
+        with:
+          root_file: ${{ inputs.root_file }}
+          working_directory: ${{ inputs.paper_dir }}
+          texlive_version: ${{ inputs.texlive_version }}
+          latexmk_use_xelatex: ${{ inputs.latex_engine == 'xelatex' }}
+          latexmk_use_lualatex: ${{ inputs.latex_engine == 'lualatex' }}
+
+      - name: Upload build logs and initial PDF
+        uses: actions/upload-artifact@v6
+        with:
+          name: initial-build-output
+          path: |
+            ${{ inputs.paper_dir }}/*.log
+            ${{ inputs.paper_dir }}/*.pdf
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Fail if compile_only mode failed
+        if: inputs.agent_mode == 'compile_only' && steps.tex.outcome == 'failure'
+        run: exit 1
+
+  # ------------------------------------------------------------------
+  # JOB 2: LangGraph Agent + Optional Ollama SLM + Ephemeral SearXNG
+  # ------------------------------------------------------------------
+  agent-orchestrator:
+    needs: initial-compile
+    if: inputs.agent_mode != 'compile_only'
+    runs-on: ubuntu-latest
+    outputs:
+      files_changed: ${{ steps.check_diff.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Download initial build logs
+        uses: actions/download-artifact@v6
+        continue-on-error: true
+        with:
+          name: initial-build-output
+          path: ${{ inputs.paper_dir }}
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Start ephemeral SearXNG container
+        if: inputs.enable_searxng == true
+        run: |
+          docker run -d --name searxng -p 8080:8080 \
+            -v "$PWD/searxng:/etc/searxng" \
+            searxng/searxng:latest
+          for i in $(seq 1 15); do
+            if curl -sf "http://localhost:8080/healthz" >/dev/null 2>&1 || curl -sf "http://localhost:8080/" >/dev/null 2>&1; then
+              echo "SearXNG is ready."
+              break
+            fi
+            sleep 2
+          done
+
+      - name: Cache Ollama models
+        if: inputs.llm_provider == 'ollama_local'
+        uses: actions/cache@v5
+        with:
+          path: ~/.ollama
+          key: ollama-${{ inputs.model_name }}
+
+      - name: Install & start Ollama SLM
+        if: inputs.llm_provider == 'ollama_local'
+        env:
+          MODEL_NAME: ${{ inputs.model_name }}
+        run: |
+          curl -fsSL https://ollama.com/install.sh | sh
+          ollama serve > /tmp/ollama.log 2>&1 &
+          sleep 5
+          ollama pull "$MODEL_NAME"
+
+      - name: Run LangGraph Research Agent
+        env:
+          PAPER_DIR: ${{ inputs.paper_dir }}
+          ROOT_FILE: ${{ inputs.root_file }}
+          BIB_FILE: ${{ inputs.bib_file }}
+          AGENT_MODE: ${{ inputs.agent_mode }}
+          TARGET_FORMAT: ${{ inputs.target_format }}
+          LITERATURE_QUERY: ${{ inputs.literature_query }}
+          CUSTOM_INSTRUCTIONS: ${{ inputs.custom_instructions }}
+          INITIAL_COMPILE_OUTCOME: ${{ needs.initial-compile.outputs.compile_outcome }}
+          LLM_PROVIDER: ${{ inputs.llm_provider }}
+          MODEL_NAME: ${{ inputs.model_name }}
+          MAX_AGENT_STEPS: ${{ inputs.max_agent_steps }}
+          SEARXNG_URL: ${{ inputs.enable_searxng && 'http://localhost:8080/search' || '' }}
+          OPENAI_API_KEY: ${{ secrets.LLM_API_KEY }}
+          OPENAI_BASE_URL: ${{ secrets.LLM_BASE_URL }}
+        run: python -m agent.main
+
+      - name: Publish Agent Report to Job Summary
+        if: always() && hashFiles('agent_report.md') != ''
+        run: cat agent_report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check if paper files changed
+        id: check_diff
+        env:
+          PAPER_DIR: ${{ inputs.paper_dir }}
+        run: |
+          if git diff --quiet -- "$PAPER_DIR"; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload modified paper files & report
+        uses: actions/upload-artifact@v6
+        with:
+          name: agent-updated-paper
+          path: |
+            ${{ inputs.paper_dir }}/**
+            agent_report.md
+          retention-days: 7
+
+      - name: Create Pull Request with Agent Changes
+        if: inputs.auto_create_pr == true && steps.check_diff.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAPER_DIR: ${{ inputs.paper_dir }}
+          AGENT_MODE: ${{ inputs.agent_mode }}
+        run: |
+          BRANCH="agent/${AGENT_MODE}-${GITHUB_RUN_ID}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+          git add "$PAPER_DIR"
+          git commit -m "chore(latex-agent): automated ${AGENT_MODE} updates"
+          git push origin "$BRANCH"
+          gh pr create \
+            --title "LaTeX Agent (${AGENT_MODE}): Automated updates" \
+            --body-file agent_report.md \
+            --base "${{ github.ref_name }}" \
+            --head "$BRANCH"
+
+  # ------------------------------------------------------------------
+  # JOB 3: Verify Re-Compilation after Agent Edits
+  # ------------------------------------------------------------------
+  verify-compile:
+    needs: agent-orchestrator
+    if: needs.agent-orchestrator.outputs.files_changed == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Download agent-modified files
+        uses: actions/download-artifact@v6
+        with:
+          name: agent-updated-paper
+          path: .
+
+      - name: Compile verified LaTeX document
+        uses: xu-cheng/latex-action@v4
+        with:
+          root_file: ${{ inputs.root_file }}
+          working_directory: ${{ inputs.paper_dir }}
+          texlive_version: ${{ inputs.texlive_version }}
+          latexmk_use_xelatex: ${{ inputs.latex_engine == 'xelatex' }}
+          latexmk_use_lualatex: ${{ inputs.latex_engine == 'lualatex' }}
+
+      - name: Upload final verified PDF
+        uses: actions/upload-artifact@v6
+        with:
+          name: verified-final-pdf
+          path: ${{ inputs.paper_dir }}/*.pdf
+          retention-days: 14

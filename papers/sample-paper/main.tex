@@ -1,0 +1,23 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath}
+\usepackage{cite}
+
+\title{Automated Research Pipelines with Small Language Models}
+\author{Test Author}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This sample manuscript tests automated LaTeX repair and citation validation in CI/CD.
+\end{abstract}
+
+\section{Introduction}
+Transformer architectures transformed modern NLP \cite{vaswani2017attention}.
+% Intentional syntax error below (missing closing brace) to test fix_latex_only:
+\textbf{This bold sentence is intentionally broken for testing.
+
+\bibliographystyle{plain}
+\bibliography{references}
+\end{document}

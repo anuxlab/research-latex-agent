@@ -1,0 +1,25 @@
+\documentclass[11pt]{article}
+\usepackage{amsmath}
+\usepackage{cite}
+
+\title{Baseline Clean Manuscript for CI Compilation}
+\author{Research Automation Suite}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A clean, error-free LaTeX paper designed to verify compile_only mode and PDF artifact uploads.
+\end{abstract}
+
+\section{Overview}
+Given a model $f_\theta(x)$, we optimize the objective:
+\begin{equation}
+  \mathcal{L}(\theta) = \frac{1}{N} \sum_{i=1}^{N} \ell(f_\theta(x_i), y_i).
+\end{equation}
+This formulation follows standard practice \cite{he2016deep}.
+
+\bibliographystyle{plain}
+\bibliography{references}
+\end{document}

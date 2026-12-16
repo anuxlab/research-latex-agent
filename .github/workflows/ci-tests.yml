@@ -1,0 +1,30 @@
+name: Agent Unit & Integration Tests
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'agent/**'
+      - 'tests/**'
+      - '.github/workflows/**'
+      - 'searxng/**'
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install runtime and test dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install -r requirements-dev.txt
+
+      - name: Run full pytest suite
+        run: pytest -v --tb=short
