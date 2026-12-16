@@ -1,0 +1,10 @@
+Runaway argument?
+{This bold sentence is intentionally broken for testing. \par \bibliographystyl
+e \ETC.
+! File ended while scanning use of \textbf .
+<inserted text> 
+                \par 
+<*> main.tex
+            
+---
+!  ==> Fatal error occurred, no output PDF file produced!
