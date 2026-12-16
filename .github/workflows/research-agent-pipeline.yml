@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       paper_dir:
-        description: 'Paper directory path'
+        description: 'Paper directory path (created if generating a new paper)'
         type: string
         required: true
         default: 'papers/sample-paper'
@@ -41,13 +41,19 @@ on:
         default: 'full_pipeline'
         options:
           - full_pipeline
+          - generate_paper
           - fix_latex_only
           - format_convert
           - literature_review
           - validate_citations
           - compile_only
+      paper_topic:
+        description: 'Paper title or research topic (for generate_paper / full_pipeline)'
+        type: string
+        required: false
+        default: ''
       target_format:
-        description: 'Target journal/conference format (for format_convert or full_pipeline)'
+        description: 'Target journal/conference format'
         type: choice
         default: 'none'
         options:
@@ -57,7 +63,7 @@ on:
           - springer_lncs
           - arxiv_preprint
       literature_query:
-        description: 'Search query for literature review or claim validation'
+        description: 'Search query for OpenAlex + SearXNG literature & web validation'
         type: string
         required: false
         default: ''
@@ -83,32 +89,55 @@ on:
         required: true
         default: 'qwen2.5-coder:3b'
       max_agent_steps:
-        description: 'Max LangGraph tool-calling iterations (bounds CPU time)'
+        description: 'Max LangGraph tool-calling iterations'
         type: string
         required: true
-        default: '8'
+        default: '10'
+      commit_outputs_to_repo:
+        description: 'Commit updated paper, initial/final PDFs, and error logs back to repo'
+        type: boolean
+        default: true
       auto_create_pr:
-        description: 'Create a Pull Request with agent modifications'
+        description: 'Open a Pull Request instead of committing directly to the current branch'
         type: boolean
         default: false
+      auto_raise_issues:
+        description: 'Raise (deduplicated) GitHub Issues on compilation or agent errors'
+        type: boolean
+        default: true
 
 permissions:
   contents: write
   pull-requests: write
+  issues: write
 
 jobs:
   # ------------------------------------------------------------------
-  # JOB 1: Initial LaTeX Compilation (isolated disk for TeX Live)
+  # JOB 1: Initial LaTeX Compilation (records initial PDF & errors)
   # ------------------------------------------------------------------
   initial-compile:
     runs-on: ubuntu-latest
     outputs:
       compile_outcome: ${{ steps.tex.outcome }}
+      paper_existed: ${{ steps.check_exists.outputs.exists }}
     steps:
       - uses: actions/checkout@v6
 
+      - name: Check if initial paper exists
+        id: check_exists
+        env:
+          PAPER_DIR: ${{ inputs.paper_dir }}
+          ROOT_FILE: ${{ inputs.root_file }}
+        run: |
+          if [ -f "${PAPER_DIR}/${ROOT_FILE}" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Compile initial LaTeX document
         id: tex
+        if: steps.check_exists.outputs.exists == 'true'
         continue-on-error: true
         uses: xu-cheng/latex-action@v4
         with:
@@ -118,22 +147,32 @@ jobs:
           latexmk_use_xelatex: ${{ inputs.latex_engine == 'xelatex' }}
           latexmk_use_lualatex: ${{ inputs.latex_engine == 'lualatex' }}
 
-      - name: Upload build logs and initial PDF
+      - name: Record initial build outputs and errors
+        env:
+          PAPER_DIR: ${{ inputs.paper_dir }}
+          ROOT_FILE: ${{ inputs.root_file }}
+          OUTCOME: ${{ steps.tex.outcome }}
+          EXISTED: ${{ steps.check_exists.outputs.exists }}
+        run: |
+          mkdir -p initial-record
+          STEM="${ROOT_FILE%.*}"
+          if [ "$EXISTED" != "true" ]; then
+            echo "skipped_new_paper" > initial-record/status.txt
+          else
+            echo "${OUTCOME:-unknown}" > initial-record/status.txt
+            [ -f "${PAPER_DIR}/${STEM}.log" ] && cp "${PAPER_DIR}/${STEM}.log" initial-record/initial.log || true
+            [ -f "${PAPER_DIR}/${STEM}.pdf" ] && cp "${PAPER_DIR}/${STEM}.pdf" initial-record/initial.pdf || true
+          fi
+
+      - name: Upload initial build record artifact
         uses: actions/upload-artifact@v6
         with:
           name: initial-build-output
-          path: |
-            ${{ inputs.paper_dir }}/*.log
-            ${{ inputs.paper_dir }}/*.pdf
-          if-no-files-found: ignore
-          retention-days: 7
-
-      - name: Fail if compile_only mode failed
-        if: inputs.agent_mode == 'compile_only' && steps.tex.outcome == 'failure'
-        run: exit 1
+          path: initial-record/**
+          retention-days: 14
 
   # ------------------------------------------------------------------
-  # JOB 2: LangGraph Agent + Optional Ollama SLM + Ephemeral SearXNG
+  # JOB 2: LangGraph Agent + Ollama/API LLM + Ephemeral SearXNG
   # ------------------------------------------------------------------
   agent-orchestrator:
     needs: initial-compile
@@ -141,15 +180,27 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       files_changed: ${{ steps.check_diff.outputs.changed }}
+      agent_outcome: ${{ steps.run_agent.outcome }}
     steps:
       - uses: actions/checkout@v6
 
-      - name: Download initial build logs
+      - name: Download initial build record
         uses: actions/download-artifact@v6
         continue-on-error: true
         with:
           name: initial-build-output
-          path: ${{ inputs.paper_dir }}
+          path: initial-record
+
+      - name: Place initial log into paper directory for agent inspection
+        env:
+          PAPER_DIR: ${{ inputs.paper_dir }}
+          ROOT_FILE: ${{ inputs.root_file }}
+        run: |
+          mkdir -p "$PAPER_DIR"
+          STEM="${ROOT_FILE%.*}"
+          if [ -f "initial-record/initial.log" ]; then
+            cp initial-record/initial.log "${PAPER_DIR}/${STEM}.log"
+          fi
 
       - uses: actions/setup-python@v6
         with:
@@ -191,11 +242,14 @@ jobs:
           ollama pull "$MODEL_NAME"
 
       - name: Run LangGraph Research Agent
+        id: run_agent
+        continue-on-error: true
         env:
           PAPER_DIR: ${{ inputs.paper_dir }}
           ROOT_FILE: ${{ inputs.root_file }}
           BIB_FILE: ${{ inputs.bib_file }}
           AGENT_MODE: ${{ inputs.agent_mode }}
+          PAPER_TOPIC: ${{ inputs.paper_topic }}
           TARGET_FORMAT: ${{ inputs.target_format }}
           LITERATURE_QUERY: ${{ inputs.literature_query }}
           CUSTOM_INSTRUCTIONS: ${{ inputs.custom_instructions }}
@@ -208,67 +262,58 @@ jobs:
           OPENAI_BASE_URL: ${{ secrets.LLM_BASE_URL }}
         run: python -m agent.main
 
-      - name: Publish Agent Report to Job Summary
-        if: always() && hashFiles('agent_report.md') != ''
-        run: cat agent_report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Remove temporary log before diff check
+        env:
+          PAPER_DIR: ${{ inputs.paper_dir }}
+          ROOT_FILE: ${{ inputs.root_file }}
+        run: |
+          STEM="${ROOT_FILE%.*}"
+          rm -f "${PAPER_DIR}/${STEM}.log"
 
-      - name: Check if paper files changed
+      - name: Check if paper files changed or were created
         id: check_diff
         env:
           PAPER_DIR: ${{ inputs.paper_dir }}
         run: |
-          if git diff --quiet -- "$PAPER_DIR"; then
-            echo "changed=false" >> "$GITHUB_OUTPUT"
-          else
+          if [ -n "$(git status --porcelain -- "$PAPER_DIR")" ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Upload modified paper files & report
+      - name: Upload agent-updated paper & report
         uses: actions/upload-artifact@v6
         with:
           name: agent-updated-paper
           path: |
             ${{ inputs.paper_dir }}/**
             agent_report.md
-          retention-days: 7
-
-      - name: Create Pull Request with Agent Changes
-        if: inputs.auto_create_pr == true && steps.check_diff.outputs.changed == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PAPER_DIR: ${{ inputs.paper_dir }}
-          AGENT_MODE: ${{ inputs.agent_mode }}
-        run: |
-          BRANCH="agent/${AGENT_MODE}-${GITHUB_RUN_ID}"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git checkout -b "$BRANCH"
-          git add "$PAPER_DIR"
-          git commit -m "chore(latex-agent): automated ${AGENT_MODE} updates"
-          git push origin "$BRANCH"
-          gh pr create \
-            --title "LaTeX Agent (${AGENT_MODE}): Automated updates" \
-            --body-file agent_report.md \
-            --base "${{ github.ref_name }}" \
-            --head "$BRANCH"
+          if-no-files-found: ignore
+          retention-days: 14
 
   # ------------------------------------------------------------------
-  # JOB 3: Verify Re-Compilation after Agent Edits
+  # JOB 3: Final Verification Compile (records final PDF & errors)
   # ------------------------------------------------------------------
   verify-compile:
-    needs: agent-orchestrator
-    if: needs.agent-orchestrator.outputs.files_changed == 'true'
+    needs: [initial-compile, agent-orchestrator]
+    if: always() && (inputs.agent_mode == 'compile_only' || needs.agent-orchestrator.result != 'cancelled')
     runs-on: ubuntu-latest
+    outputs:
+      final_compile_outcome: ${{ steps.tex_final.outcome }}
     steps:
       - uses: actions/checkout@v6
 
-      - name: Download agent-modified files
+      - name: Download agent-updated paper
+        if: inputs.agent_mode != 'compile_only'
         uses: actions/download-artifact@v6
+        continue-on-error: true
         with:
           name: agent-updated-paper
           path: .
 
-      - name: Compile verified LaTeX document
+      - name: Compile final LaTeX document
+        id: tex_final
+        continue-on-error: true
         uses: xu-cheng/latex-action@v4
         with:
           root_file: ${{ inputs.root_file }}
@@ -277,9 +322,121 @@ jobs:
           latexmk_use_xelatex: ${{ inputs.latex_engine == 'xelatex' }}
           latexmk_use_lualatex: ${{ inputs.latex_engine == 'lualatex' }}
 
-      - name: Upload final verified PDF
+      - name: Record final build outputs and errors
+        env:
+          PAPER_DIR: ${{ inputs.paper_dir }}
+          ROOT_FILE: ${{ inputs.root_file }}
+          OUTCOME: ${{ steps.tex_final.outcome }}
+        run: |
+          mkdir -p final-record
+          STEM="${ROOT_FILE%.*}"
+          echo "${OUTCOME:-unknown}" > final-record/status.txt
+          [ -f "${PAPER_DIR}/${STEM}.log" ] && cp "${PAPER_DIR}/${STEM}.log" final-record/final.log || true
+          [ -f "${PAPER_DIR}/${STEM}.pdf" ] && cp "${PAPER_DIR}/${STEM}.pdf" final-record/final.pdf || true
+
+      - name: Upload final build record artifact
         uses: actions/upload-artifact@v6
         with:
-          name: verified-final-pdf
-          path: ${{ inputs.paper_dir }}/*.pdf
+          name: final-build-output
+          path: final-record/**
           retention-days: 14
+
+  # ------------------------------------------------------------------
+  # JOB 4: Record Initial/Final Outputs, Commit to Repo, & Raise Deduplicated Issues
+  # ------------------------------------------------------------------
+  publish-and-report:
+    needs: [initial-compile, agent-orchestrator, verify-compile]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Install Python dependencies
+        run: pip install -r requirements.txt
+
+      - name: Download all pipeline artifacts
+        uses: actions/download-artifact@v6
+        continue-on-error: true
+        with:
+          path: _artifacts
+
+      - name: Assemble build-records and restore updated paper files
+        env:
+          PAPER_DIR: ${{ inputs.paper_dir }}
+          ROOT_FILE: ${{ inputs.root_file }}
+          AGENT_MODE: ${{ inputs.agent_mode }}
+          MODEL_NAME: ${{ inputs.model_name }}
+          INITIAL_OUTCOME: ${{ needs.initial-compile.outputs.compile_outcome }}
+          AGENT_OUTCOME: ${{ needs.agent-orchestrator.outputs.agent_outcome }}
+          FINAL_OUTCOME: ${{ needs.verify-compile.outputs.final_compile_outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python -m agent.build_recorder \
+            --paper-dir "$PAPER_DIR" \
+            --artifacts-dir "_artifacts" \
+            --initial-outcome "${INITIAL_OUTCOME:-skipped}" \
+            --agent-outcome "${AGENT_OUTCOME:-skipped}" \
+            --final-outcome "${FINAL_OUTCOME:-unknown}" \
+            --mode "$AGENT_MODE" \
+            --model "$MODEL_NAME" \
+            --run-url "$RUN_URL"
+
+      - name: Publish Build Summary to GitHub Job Summary
+        env:
+          PAPER_DIR: ${{ inputs.paper_dir }}
+        run: |
+          if [ -f "${PAPER_DIR}/build-records/build_summary.md" ]; then
+            cat "${PAPER_DIR}/build-records/build_summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Commit updated paper & build records back to repo
+        if: inputs.commit_outputs_to_repo == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PAPER_DIR: ${{ inputs.paper_dir }}
+          AGENT_MODE: ${{ inputs.agent_mode }}
+          AUTO_PR: ${{ inputs.auto_create_pr }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$PAPER_DIR"
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
+
+          if [ "$AUTO_PR" = "true" ]; then
+            BRANCH="agent/${AGENT_MODE}-${GITHUB_RUN_ID}"
+            git checkout -b "$BRANCH"
+            git commit -m "chore(latex-agent): ${AGENT_MODE} outputs & build records [skip ci]"
+            git push origin "$BRANCH"
+            gh pr create \
+              --title "LaTeX Agent (${AGENT_MODE}): Updated paper & build records" \
+              --body-file "${PAPER_DIR}/build-records/build_summary.md" \
+              --base "${{ github.ref_name }}" \
+              --head "$BRANCH"
+          else
+            git commit -m "chore(latex-agent): ${AGENT_MODE} outputs & build records [skip ci]"
+            git pull --rebase origin "${{ github.ref_name }}" || true
+            git push origin "HEAD:${{ github.ref_name }}"
+          fi
+
+      - name: Raise or update deduplicated GitHub Issues on errors (or auto-close if resolved)
+        if: inputs.auto_raise_issues == true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_SHA: ${{ github.sha }}
+          PAPER_DIR: ${{ inputs.paper_dir }}
+          AGENT_MODE: ${{ inputs.agent_mode }}
+          MODEL_NAME: ${{ inputs.model_name }}
+          INITIAL_OUTCOME: ${{ needs.initial-compile.outputs.compile_outcome }}
+          AGENT_OUTCOME: ${{ needs.agent-orchestrator.outputs.agent_outcome }}
+          FINAL_OUTCOME: ${{ needs.verify-compile.outputs.final_compile_outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: python -m agent.issue_tracker

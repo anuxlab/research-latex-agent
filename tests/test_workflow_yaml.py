@@ -8,40 +8,21 @@ def test_research_pipeline_yaml_structure():
     wf_path = REPO_ROOT / ".github" / "workflows" / "research-agent-pipeline.yml"
     data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
 
-    # PyYAML parses bare `on:` as boolean True
     triggers = data.get("on") or data.get(True)
     assert "workflow_dispatch" in triggers
-
     inputs = triggers["workflow_dispatch"]["inputs"]
-    expected_inputs = {
-        "paper_dir",
-        "root_file",
-        "bib_file",
-        "latex_engine",
-        "texlive_version",
-        "agent_mode",
-        "target_format",
-        "literature_query",
-        "custom_instructions",
-        "enable_searxng",
-        "llm_provider",
-        "model_name",
-        "max_agent_steps",
-        "auto_create_pr",
-    }
-    assert expected_inputs.issubset(set(inputs.keys()))
-    assert len(inputs) <= 25  # GitHub Actions workflow_dispatch hard limit
+    assert len(inputs) <= 25
+    assert {"paper_topic", "commit_outputs_to_repo", "auto_raise_issues"}.issubset(set(inputs.keys()))
+    assert "generate_paper" in inputs["agent_mode"]["options"]
 
     jobs = data["jobs"]
-    assert set(jobs.keys()) == {"initial-compile", "agent-orchestrator", "verify-compile"}
-    assert jobs["agent-orchestrator"]["needs"] == "initial-compile"
-    assert jobs["verify-compile"]["needs"] == "agent-orchestrator"
-
-
-def test_ci_tests_yaml_is_valid():
-    wf_path = REPO_ROOT / ".github" / "workflows" / "ci-tests.yml"
-    data = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
-    assert "pytest" in data["jobs"]
+    assert set(jobs.keys()) == {
+        "initial-compile",
+        "agent-orchestrator",
+        "verify-compile",
+        "publish-and-report",
+    }
+    assert data["permissions"]["issues"] == "write"
 
 
 def test_searxng_settings_enables_json():

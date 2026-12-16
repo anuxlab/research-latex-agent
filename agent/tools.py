@@ -8,7 +8,7 @@ import requests
 from langchain_core.tools import tool
 from pybtex.database import parse_file
 
-HTTP_HEADERS = {"User-Agent": "ResearchLatexAgent/1.0 (mailto:ci@example.org)"}
+HTTP_HEADERS = {"User-Agent": "ResearchLatexAgent/2.0 (mailto:ci@example.org)"}
 
 
 def _safe_path(relative_path: str) -> Path:
@@ -21,27 +21,41 @@ def _safe_path(relative_path: str) -> Path:
     return target
 
 
-@tool
-def parse_latex_log(log_path: str) -> str:
-    """Parse a LaTeX .log file and return error blocks with line numbers."""
-    path = _safe_path(log_path)
-    if not path.exists():
-        return f"Log file not found at {log_path}."
-
-    lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+def extract_latex_errors_from_text(log_text: str, max_blocks: int = 8) -> str:
+    """Extract fatal LaTeX errors, runaway arguments, and file:line errors from a .log string."""
+    lines = log_text.splitlines()
     errors = []
-    for idx, line in enumerate(lines):
-        if line.startswith("!") or re.search(r":\d+:\s", line):
-            snippet = "\n".join(lines[idx : min(idx + 8, len(lines))])
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if (
+            line.startswith("!")
+            or line.startswith("Runaway argument?")
+            or re.search(r"\.tex:\d+:\s", line)
+        ):
+            snippet = "\n".join(lines[i : min(i + 8, len(lines))])
             errors.append(snippet)
+            i += 6
+        else:
+            i += 1
 
     if not errors:
         return "No fatal LaTeX errors found in log."
-    return "\n---\n".join(errors[:6])
+    return "\n---\n".join(errors[:max_blocks])
 
 
 @tool
-def read_latex_window(file_path: str, start_line: int = 1, end_line: int = 120) -> str:
+def parse_latex_log(log_path: str) -> str:
+    """Parse a LaTeX .log file and return error blocks with line numbers and runaway arguments."""
+    path = _safe_path(log_path)
+    if not path.exists():
+        return f"Log file not found at {log_path}."
+    log_text = path.read_text(encoding="utf-8", errors="ignore")
+    return extract_latex_errors_from_text(log_text)
+
+
+@tool
+def read_latex_window(file_path: str, start_line: int = 1, end_line: int = 140) -> str:
     """Read a numbered line window from a .tex or .bib file."""
     path = _safe_path(file_path)
     if not path.exists():
@@ -80,6 +94,100 @@ def apply_latex_patch(file_path: str, old_snippet: str, new_snippet: str) -> str
 
 
 @tool
+def create_paper_scaffold(
+    tex_path: str,
+    title: str,
+    authors: str = "Research Author",
+    abstract: str = "Abstract pending completion.",
+    template_format: str = "article",
+    bib_stem: str = "references",
+) -> str:
+    """Create a clean, compilable LaTeX paper scaffold with standard research sections."""
+    path = _safe_path(tex_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+
+    fmt_map = {
+        "IEEEtran": "\\documentclass[conference]{IEEEtran}",
+        "acmart": "\\documentclass[sigconf]{acmart}",
+        "springer_lncs": "\\documentclass[runningheads]{llncs}",
+        "arxiv_preprint": "\\documentclass[11pt]{article}\n\\usepackage[margin=1in]{geometry}",
+        "article": "\\documentclass[11pt]{article}",
+        "none": "\\documentclass[11pt]{article}",
+    }
+    doc_class = fmt_map.get(template_format, "\\documentclass[11pt]{article}")
+
+    content = (
+        f"{doc_class}\n"
+        "\\usepackage{amsmath,amssymb}\n"
+        "\\usepackage{graphicx}\n"
+        "\\usepackage{booktabs}\n"
+        "\\usepackage{cite}\n"
+        "\\usepackage{hyperref}\n\n"
+        f"\\title{{{title}}}\n"
+        f"\\author{{{authors}}}\n"
+        "\\date{\\today}\n\n"
+        "\\begin{document}\n"
+        "\\maketitle\n\n"
+        "\\begin{abstract}\n"
+        f"{abstract}\n"
+        "\\end{abstract}\n\n"
+        "\\section{Introduction}\n"
+        "% Draft introduction here.\n\n"
+        "\\section{Related Work}\n"
+        "% Draft related work with verified citations here.\n\n"
+        "\\section{Methodology}\n"
+        "% Draft methodology here.\n\n"
+        "\\section{Experiments and Discussion}\n"
+        "% Draft experimental setup, results, and discussion here.\n\n"
+        "\\section{Conclusion}\n"
+        "% Draft conclusion here.\n\n"
+        "\\bibliographystyle{plain}\n"
+        f"\\bibliography{{{bib_stem}}}\n"
+        "\\end{document}\n"
+    )
+    path.write_text(content, encoding="utf-8")
+
+    bib_path = path.parent / f"{bib_stem}.bib"
+    if not bib_path.exists():
+        bib_path.write_text("", encoding="utf-8")
+
+    return f"Created compilable LaTeX scaffold at {tex_path} (format={template_format})."
+
+
+@tool
+def upsert_latex_section(file_path: str, section_title: str, section_body: str) -> str:
+    """Replace an existing \section{section_title} body or insert a new section before bibliography/end."""
+    path = _safe_path(file_path)
+    if not path.exists():
+        return f"File not found: {file_path}"
+
+    content = path.read_text(encoding="utf-8")
+    escaped_title = re.escape(section_title)
+    pattern = re.compile(
+        rf"(\\section\{{{escaped_title}\}}\s*\n)(.*?)(?=\\section\{{|\\bibliographystyle\{{|\\bibliography\{{|\\end\{{document\}})",
+        re.DOTALL,
+    )
+
+    clean_body = section_body.strip() + "\n\n"
+    if pattern.search(content):
+        updated = pattern.sub(lambda m: m.group(1) + clean_body, content, count=1)
+        path.write_text(updated, encoding="utf-8")
+        return f"Updated section '{section_title}' in {file_path}."
+
+    # Insert before bibliography or \end{document}
+    anchor = re.search(r"(\\bibliographystyle\{|\\bibliography\{|\\end\{document\})", content)
+    new_block = f"\\section{{{section_title}}}\n{clean_body}"
+    if anchor:
+        idx = anchor.start()
+        updated = content[:idx] + new_block + content[idx:]
+    else:
+        updated = content + "\n" + new_block
+
+    path.write_text(updated, encoding="utf-8")
+    return f"Inserted new section '{section_title}' into {file_path}."
+
+
+@tool
 def searxng_web_search(query: str, max_results: int = 5) -> str:
     """Search the open web via the local ephemeral SearXNG JSON API."""
     url = os.getenv("SEARXNG_URL", "")
@@ -99,13 +207,30 @@ def searxng_web_search(query: str, max_results: int = 5) -> str:
             {
                 "title": r.get("title", ""),
                 "url": r.get("url", ""),
-                "snippet": (r.get("content") or "")[:240],
+                "snippet": (r.get("content") or "")[:280],
             }
             for r in results
         ]
         return json.dumps(compact, indent=2)
     except Exception as exc:
         return f"SearXNG query failed: {exc}"
+
+
+@tool
+def fetch_webpage_text(url: str, max_chars: int = 2500) -> str:
+    """Fetch a webpage URL and return cleaned plain text for claim validation or content drafting."""
+    if not url.startswith(("http://", "https://")):
+        return "Invalid URL: must start with http:// or https://."
+    try:
+        resp = requests.get(url, headers=HTTP_HEADERS, timeout=12)
+        resp.raise_for_status()
+        html = resp.text
+        text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", html, flags=re.DOTALL | re.IGNORECASE)
+        text = re.sub(r"<[^>]+>", " ", text)
+        text = re.sub(r"\s+", " ", text).strip()
+        return text[:max_chars]
+    except Exception as exc:
+        return f"Failed to fetch {url}: {exc}"
 
 
 @tool
@@ -148,6 +273,10 @@ def verify_bibtex_file(bib_path: str) -> str:
     path = _safe_path(bib_path)
     if not path.exists():
         return f"BibTeX file not found: {bib_path}"
+
+    raw = path.read_text(encoding="utf-8").strip()
+    if not raw:
+        return json.dumps([], indent=2)
 
     bib_data = parse_file(str(path))
     report = []
@@ -239,6 +368,6 @@ def append_verified_bibtex(bib_path: str, openalex_id: str) -> str:
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("a", encoding="utf-8") as fh:
             fh.write(entry)
-        return f"Appended verified BibTeX entry '{cite_key}' to {bib_path}."
+        return f"Appended verified BibTeX entry '{cite_key}' to {bib_path}. Use \\cite{{{cite_key}}} in LaTeX."
     except Exception as exc:
         return f"Failed to append BibTeX for {openalex_id}: {exc}"

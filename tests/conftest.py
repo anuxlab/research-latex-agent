@@ -1,4 +1,3 @@
-from pathlib import Path
 import pytest
 
 
@@ -11,17 +10,21 @@ def sample_workspace(tmp_path, monkeypatch):
     tex_content = (
         "\\documentclass{article}\n"
         "\\begin{document}\n"
+        "\\section{Introduction}\n"
         "Hello \\textbf{world.\n"
+        "\\bibliographystyle{plain}\n"
+        "\\bibliography{references}\n"
         "\\end{document}\n"
     )
     (paper_dir / "main.tex").write_text(tex_content, encoding="utf-8")
 
     log_content = (
         "This is pdfTeX, Version 3.141592653\n"
-        "! Emergency stop.\n"
-        "l.3 Hello \\textbf{world.\n"
-        "                         \n"
-        "*** (job aborted, no legal \\end found)\n"
+        "Runaway argument?\n"
+        "{world. \\par \\bibliographystyle \\ETC.\n"
+        "! File ended while scanning use of \\textbf .\n"
+        "<*> main.tex\n"
+        "!  ==> Fatal error occurred, no output PDF file produced!\n"
     )
     (paper_dir / "main.log").write_text(log_content, encoding="utf-8")
 

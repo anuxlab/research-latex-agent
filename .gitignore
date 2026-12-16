@@ -3,6 +3,7 @@ __pycache__/
 .pytest_cache/
 .venv/
 venv/
+_artifacts/
 agent_report.md
 papers/**/*.aux
 papers/**/*.bbl
@@ -13,4 +14,7 @@ papers/**/*.log
 papers/**/*.out
 papers/**/*.pdf
 papers/**/*.synctex.gz
+# Always track recorded initial/final PDFs, error logs, and reports committed by CI:
+!papers/**/build-records/
+!papers/**/build-records/**
 .DS_Store

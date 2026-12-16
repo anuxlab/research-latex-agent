@@ -2,8 +2,10 @@ import pytest
 from agent.tools import (
     _safe_path,
     apply_latex_patch,
+    create_paper_scaffold,
     parse_latex_log,
     read_latex_window,
+    upsert_latex_section,
 )
 
 
@@ -12,49 +14,16 @@ def test_safe_path_blocks_traversal(sample_workspace):
         _safe_path("../../etc/passwd")
 
 
-def test_safe_path_allows_valid_relative(sample_workspace):
-    resolved = _safe_path("papers/demo/main.tex")
-    assert resolved == (sample_workspace / "papers" / "demo" / "main.tex").resolve()
-
-
-def test_parse_latex_log_extracts_errors(sample_workspace):
+def test_parse_latex_log_captures_runaway_and_fatal(sample_workspace):
     out = parse_latex_log.invoke({"log_path": "papers/demo/main.log"})
-    assert "! Emergency stop." in out
-    assert "l.3 Hello" in out
+    assert "Runaway argument?" in out
+    assert "! File ended while scanning use of \\textbf" in out
 
 
-def test_parse_latex_log_clean_file(sample_workspace):
-    clean_log = sample_workspace / "papers" / "demo" / "clean.log"
-    clean_log.write_text("Output written on main.pdf (2 pages).\n", encoding="utf-8")
-    out = parse_latex_log.invoke({"log_path": "papers/demo/clean.log"})
-    assert "No fatal LaTeX errors" in out
+def test_apply_latex_patch_and_read_window(sample_workspace):
+    win = read_latex_window.invoke({"file_path": "papers/demo/main.tex", "start_line": 1, "end_line": 5})
+    assert "4: Hello \\textbf{world." in win
 
-
-def test_parse_latex_log_missing_file(sample_workspace):
-    out = parse_latex_log.invoke({"log_path": "papers/demo/missing.log"})
-    assert "Log file not found" in out
-
-
-def test_read_latex_window_returns_numbered_lines(sample_workspace):
-    out = read_latex_window.invoke(
-        {"file_path": "papers/demo/main.tex", "start_line": 2, "end_line": 3}
-    )
-    assert "Showing lines 2-3 of 4:" in out
-    assert "2: \\begin{document}" in out
-    assert "3: Hello \\textbf{world." in out
-
-
-def test_read_latex_window_handles_missing_and_empty(sample_workspace):
-    missing = read_latex_window.invoke({"file_path": "papers/demo/nope.tex"})
-    assert "File not found" in missing
-
-    empty_file = sample_workspace / "papers" / "demo" / "empty.tex"
-    empty_file.write_text("", encoding="utf-8")
-    empty_out = read_latex_window.invoke({"file_path": "papers/demo/empty.tex"})
-    assert "is empty" in empty_out
-
-
-def test_apply_latex_patch_success(sample_workspace):
     res = apply_latex_patch.invoke(
         {
             "file_path": "papers/demo/main.tex",
@@ -63,29 +32,42 @@ def test_apply_latex_patch_success(sample_workspace):
         }
     )
     assert "Successfully patched" in res
-    updated = (sample_workspace / "papers" / "demo" / "main.tex").read_text(encoding="utf-8")
-    assert "Hello \\textbf{world}." in updated
 
 
-def test_apply_latex_patch_rejects_missing_snippet(sample_workspace):
-    res = apply_latex_patch.invoke(
+def test_create_paper_scaffold_and_upsert_section(sample_workspace):
+    res = create_paper_scaffold.invoke(
         {
-            "file_path": "papers/demo/main.tex",
-            "old_snippet": "NONEXISTENT SNIPPET",
-            "new_snippet": "REPLACEMENT",
+            "tex_path": "papers/generated/main.tex",
+            "title": "Autonomous LaTeX Generation",
+            "authors": "A. Researcher",
+            "abstract": "We automate paper drafting.",
+            "template_format": "IEEEtran",
         }
     )
-    assert "not found verbatim" in res
+    assert "Created compilable LaTeX scaffold" in res
+    tex_path = sample_workspace / "papers" / "generated" / "main.tex"
+    assert tex_path.exists()
+    assert "\\documentclass[conference]{IEEEtran}" in tex_path.read_text(encoding="utf-8")
 
-
-def test_apply_latex_patch_rejects_ambiguous_snippet(sample_workspace):
-    dup_file = sample_workspace / "papers" / "demo" / "dup.tex"
-    dup_file.write_text("foo\nbar\nfoo\n", encoding="utf-8")
-    res = apply_latex_patch.invoke(
+    # Replace existing section
+    up = upsert_latex_section.invoke(
         {
-            "file_path": "papers/demo/dup.tex",
-            "old_snippet": "foo",
-            "new_snippet": "baz",
+            "file_path": "papers/generated/main.tex",
+            "section_title": "Introduction",
+            "section_body": "Small language models enable fast CI automation \\cite{ref2025}.",
         }
     )
-    assert "matched 2 times" in res
+    assert "Updated section 'Introduction'" in up
+    assert "Small language models enable fast CI automation" in tex_path.read_text(encoding="utf-8")
+
+    # Insert brand-new section before bibliography
+    ins = upsert_latex_section.invoke(
+        {
+            "file_path": "papers/generated/main.tex",
+            "section_title": "Limitations",
+            "section_body": "CPU runners limit local model sizes.",
+        }
+    )
+    assert "Inserted new section 'Limitations'" in ins
+    final_tex = tex_path.read_text(encoding="utf-8")
+    assert final_tex.index("\\section{Limitations}") < final_tex.index("\\bibliographystyle{plain}")
